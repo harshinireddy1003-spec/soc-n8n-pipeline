@@ -191,6 +191,7 @@ const payload = JSON.stringify(report.json.payload);
 assert.equal(report.json.post, true);
 assert.ok(report.json.text.startsWith('<!here> '), 'template adds @here for high risk');
 assert.ok(!payload.includes('<!channel>') && !payload.includes('<https://evil'), 'model/alert text cannot inject mentions or links');
+assert.ok(!report.json.text.includes('<!channel>') && !report.json.text.includes('<https://'), 'the plain-text fallback (notifications) escapes model text too');
 assert.ok(payload.includes('*P2* Block 198.51.100.77'), 'unknown priority falls back to P2');
 console.log(`\nslack: post=${report.json.post} risk=${report.json.overall_risk} blocks=${report.json.payload.blocks.length} chars=${payload.length}`);
 if (verbose) console.log(JSON.stringify(report.json.payload, null, 2));
