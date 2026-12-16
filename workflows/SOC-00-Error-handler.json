@@ -1,0 +1,231 @@
+{
+  "name": "SOC-00 · Error handler",
+  "nodes": [
+    {
+      "id": "cd4d3729-763d-58fe-931f-a3045269fa07",
+      "name": "About",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -200
+      ],
+      "parameters": {
+        "content": "## SOC-00 · Error handler\nRuns whenever SOC-01/02/03 fail. Logs the error to `soc.pipeline_errors` (the hourly health check counts these) and posts a short, escaped notice to Slack. Both steps continue on failure so a broken Slack token never hides the database record.",
+        "width": 900,
+        "height": 170,
+        "color": 7
+      }
+    },
+    {
+      "id": "ccb720cb-ebf0-5ec9-a0ab-856f14506ecf",
+      "name": "On workflow error",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "a5f12d60-547c-584a-a458-94c330339e03",
+      "name": "Shape error record",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        240,
+        0
+      ],
+      "parameters": {
+        "mode": "manual",
+        "assignments": {
+          "assignments": [
+            {
+              "id": "fcc053c6-ae92-531b-b6af-b84953fabac4",
+              "name": "workflow_id",
+              "value": "={{ $json.workflow?.id ?? '' }}",
+              "type": "string"
+            },
+            {
+              "id": "ed8a0f52-6d7c-5b5f-89cd-bdcebe52f2c7",
+              "name": "workflow_name",
+              "value": "={{ $json.workflow?.name ?? 'unknown workflow' }}",
+              "type": "string"
+            },
+            {
+              "id": "997cd2eb-5cfa-58e9-a3c1-52184a69a77d",
+              "name": "execution_id",
+              "value": "={{ $json.execution?.id ?? '' }}",
+              "type": "string"
+            },
+            {
+              "id": "b6aedcd7-84d6-5c02-836a-edbce61a4a25",
+              "name": "execution_url",
+              "value": "={{ $json.execution?.url ?? '' }}",
+              "type": "string"
+            },
+            {
+              "id": "49d7c261-3504-5147-b806-4958a0531891",
+              "name": "mode",
+              "value": "={{ $json.execution?.mode ?? $json.trigger?.mode ?? '' }}",
+              "type": "string"
+            },
+            {
+              "id": "3c3ce3fc-6fd2-55f8-82cc-f724a4815568",
+              "name": "last_node",
+              "value": "={{ $json.execution?.lastNodeExecuted ?? '' }}",
+              "type": "string"
+            },
+            {
+              "id": "a0092ada-b98f-55fa-b8f6-2a254777415f",
+              "name": "error_message",
+              "value": "={{ $json.execution?.error?.message ?? $json.trigger?.error?.message ?? 'unknown error' }}",
+              "type": "string"
+            },
+            {
+              "id": "7755670a-907e-5846-a8f6-5e41d0d0da03",
+              "name": "error_stack",
+              "value": "={{ String($json.execution?.error?.stack ?? $json.trigger?.error?.stack ?? '').slice(0, 8000) }}",
+              "type": "string"
+            },
+            {
+              "id": "819d7413-608f-5279-b0b8-4de69c9742ff",
+              "name": "slack_text",
+              "value": "={{ ':x: *SOC pipeline error* in _' + String(($json.workflow?.name ?? 'unknown workflow') ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') + '_' + ($json.execution?.lastNodeExecuted ? ' at node *' + String($json.execution.lastNodeExecuted ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') + '*' : '') + '\\n> ' + String(String($json.execution?.error?.message ?? $json.trigger?.error?.message ?? 'unknown error').slice(0, 700).replace(/\\s+/g, ' ') ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') + ($json.execution?.id ? '\\n_Execution ' + $json.execution.id + ' · details in soc.pipeline_errors_' : '') }}",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": false,
+        "options": {}
+      }
+    },
+    {
+      "id": "e7a36482-2f84-5b2d-b475-a3892d0f7d79",
+      "name": "Log to soc.pipeline_errors",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.9,
+      "onError": "continueRegularOutput",
+      "position": [
+        480,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO soc.pipeline_errors (workflow_id, workflow_name, execution_id, execution_url, mode, last_node, error_message, error_stack)\nVALUES ($1::text, $2::text, $3::text, $4::text, $5::text, $6::text, left($7::text, 4000), $8::text)\nRETURNING id;",
+        "options": {
+          "queryReplacement": "={{ $json.workflow_id }},{{ $json.workflow_name }},{{ $json.execution_id }},{{ $json.execution_url }},{{ $json.mode }},{{ $json.last_node }},{{ $json.error_message }},{{ $json.error_stack }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "rZL6t3QV0QmI03hX",
+          "name": "SOC Postgres buffer"
+        }
+      }
+    },
+    {
+      "id": "ffb68e8c-4354-5b67-9397-29c5e8dd30f6",
+      "name": "Notify Slack",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.7,
+      "onError": "continueRegularOutput",
+      "position": [
+        720,
+        0
+      ],
+      "parameters": {
+        "authentication": "accessToken",
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "",
+          "mode": "id"
+        },
+        "messageType": "text",
+        "text": "={{ $('Shape error record').first().json.slack_text }}",
+        "otherOptions": {
+          "includeLinkToWorkflow": false,
+          "unfurl_links": false,
+          "unfurl_media": false
+        }
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "xAC7ztPBbmfpfG7A",
+          "name": "SOC Slack bot"
+        }
+      },
+      "webhookId": "24eb8276-0ed5-4339-93aa-e23d9692a7e9"
+    },
+    {
+      "id": "b0436d0b-26dd-5918-96b3-7faa85082b13",
+      "name": "Slack setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        900,
+        -340
+      ],
+      "parameters": {
+        "content": "### Slack setup — before going live\nSet **Channel** on *Notify Slack* to your Slack **channel ID** (starts with a capital **C**), not the `#name`. In Slack: open the channel → **View channel details** → the ID is at the bottom.\n\nThen make Slack accept the post:\n1. Paste a real bot token + signing secret into the **SOC Slack bot** credential.\n2. Invite the bot to that channel: `/invite @your-bot`.\n3. The bot token needs the `chat:write` scope.\n\n`channel_not_found` means the bot is not in the channel, or a `#name` was used instead of the ID. The field is blank in the repo on purpose; a re-run of deploy.mjs keeps the ID already set in n8n.",
+        "width": 460,
+        "height": 340,
+        "color": 3
+      }
+    }
+  ],
+  "connections": {
+    "On workflow error": {
+      "main": [
+        [
+          {
+            "node": "Shape error record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Shape error record": {
+      "main": [
+        [
+          {
+            "node": "Log to soc.pipeline_errors",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log to soc.pipeline_errors": {
+      "main": [
+        [
+          {
+            "node": "Notify Slack",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "saveExecutionProgress": false,
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "timezone": "America/New_York",
+    "executionOrder": "v1",
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "tags": [
+    {
+      "name": "SOC pipeline"
+    }
+  ]
+}

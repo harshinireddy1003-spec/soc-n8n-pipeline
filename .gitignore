@@ -1,0 +1,18 @@
+# Never commit secrets: passwords, the webhook token, the n8n API key, your denylist
+secrets/
+*.env
+.env*
+*.pem
+*.key
+
+# Build output of tools/package-for-github.mjs
+dist/
+
+# Local clutter
+node_modules/
+*.log
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

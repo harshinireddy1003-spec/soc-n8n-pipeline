@@ -1,0 +1,276 @@
+{
+  "name": "SOC-03 · Health & retention",
+  "nodes": [
+    {
+      "id": "b740197f-ef91-5029-948f-b8adc98358d7",
+      "name": "About",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -260
+      ],
+      "parameters": {
+        "content": "## SOC-03 · Pipeline health & data retention\n**Hourly (:07)** `soc.health_check()` looks for: no data / silence from Security Onion, LLM backlog, old queue items, failed batches or groups, dead-letter payloads and workflow errors. Slack is only told when the set of problems changes (or every 6 h while it persists), plus one all-clear message.\n**Daily 03:15** `soc.run_retention()` deletes raw events after 30 days, analysed groups after 90 days and reports after 365 days (the n8n login cannot delete anything else).",
+        "width": 1000,
+        "height": 220,
+        "color": 7
+      }
+    },
+    {
+      "id": "144940b8-962b-5247-84d2-929a238adf19",
+      "name": "Hourly at :07",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 1,
+              "triggerAtMinute": 7
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "4051ed50-aba0-5675-a5a1-df0d8b265ea2",
+      "name": "Check pipeline health",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.9,
+      "position": [
+        240,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM soc.health_check(12, 1000, 90, 6);  -- silence hours, backlog limit, queue age minutes, re-notify hours",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "rZL6t3QV0QmI03hX",
+          "name": "SOC Postgres buffer"
+        }
+      }
+    },
+    {
+      "id": "8dd41d1c-eb3d-52c4-844a-8c8537a42caa",
+      "name": "Notify?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        480,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "240ff902-3f98-5f20-a865-3711d775975f",
+              "leftValue": "={{ $json.notify }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": false,
+        "options": {}
+      }
+    },
+    {
+      "id": "abddbb1d-9b7c-5ecc-82c0-5961d04ea04b",
+      "name": "Post health status",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.7,
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 5000,
+      "position": [
+        720,
+        -80
+      ],
+      "parameters": {
+        "authentication": "accessToken",
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "",
+          "mode": "id"
+        },
+        "messageType": "text",
+        "text": "={{ ($json.ok ? ':large_green_circle: *SOC pipeline is healthy again.*' : ':warning: *SOC pipeline needs attention*\\n' + $json.issues.map(i => '• ' + i.message).join('\\n')) + '\\n_Queue: ' + $json.metrics.queue_pending + ' pending, ' + $json.metrics.queue_retry + ' retry · last 24 h: ' + $json.metrics.events_last_24h + ' alerts, ' + $json.metrics.batches_ok_24h + ' LLM batches ok, ' + $json.metrics.batches_failed_24h + ' failed · last alert: ' + ($json.metrics.last_ingest_utc ? String($json.metrics.last_ingest_utc).slice(0, 16).replace('T', ' ') + ' UTC' : 'never') + '_' }}",
+        "otherOptions": {
+          "includeLinkToWorkflow": false,
+          "unfurl_links": false,
+          "unfurl_media": false
+        }
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "xAC7ztPBbmfpfG7A",
+          "name": "SOC Slack bot"
+        }
+      },
+      "webhookId": "b3c6b600-e91b-45cc-8d80-6418c37158df"
+    },
+    {
+      "id": "dcf66c01-027c-58d2-affe-08ccb0dcb132",
+      "name": "Nothing new",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        720,
+        120
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "7beb4064-b2b2-5740-a651-41110d2f9e62",
+      "name": "Daily at 03:15",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        320
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1,
+              "triggerAtHour": 3,
+              "triggerAtMinute": 15
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "9da8bfbc-b452-51f2-bb6d-5d833452b30b",
+      "name": "Apply retention policy",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.9,
+      "position": [
+        240,
+        320
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT soc.run_retention(30, 90, 365) AS result;  -- event days, group days, report days",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "rZL6t3QV0QmI03hX",
+          "name": "SOC Postgres buffer"
+        }
+      }
+    },
+    {
+      "id": "956d4e37-4508-5f40-923c-8b261b2544e0",
+      "name": "Slack setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1000,
+        -340
+      ],
+      "parameters": {
+        "content": "### Slack setup — before going live\nSet **Channel** on *Post health status* to your Slack **channel ID** (starts with a capital **C**), not the `#name`. In Slack: open the channel → **View channel details** → the ID is at the bottom.\n\nThen make Slack accept the post:\n1. Paste a real bot token + signing secret into the **SOC Slack bot** credential.\n2. Invite the bot to that channel: `/invite @your-bot`.\n3. The bot token needs the `chat:write` scope.\n\n`channel_not_found` means the bot is not in the channel, or a `#name` was used instead of the ID. The field is blank in the repo on purpose; a re-run of deploy.mjs keeps the ID already set in n8n.",
+        "width": 460,
+        "height": 340,
+        "color": 3
+      }
+    }
+  ],
+  "connections": {
+    "Hourly at :07": {
+      "main": [
+        [
+          {
+            "node": "Check pipeline health",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check pipeline health": {
+      "main": [
+        [
+          {
+            "node": "Notify?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify?": {
+      "main": [
+        [
+          {
+            "node": "Post health status",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nothing new",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Daily at 03:15": {
+      "main": [
+        [
+          {
+            "node": "Apply retention policy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "saveExecutionProgress": false,
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "executionTimeout": 300,
+    "errorWorkflow": "Q9ybE7Of0qQSjPGB",
+    "timezone": "America/New_York",
+    "executionOrder": "v1",
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "tags": [
+    {
+      "name": "SOC pipeline"
+    }
+  ]
+}

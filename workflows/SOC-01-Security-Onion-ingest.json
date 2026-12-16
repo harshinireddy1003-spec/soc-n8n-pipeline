@@ -1,0 +1,462 @@
+{
+  "name": "SOC-01 · Security Onion ingest",
+  "nodes": [
+    {
+      "id": "816b3362-3a17-59ef-9ffb-797c76cb2a44",
+      "name": "About",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -330
+      ],
+      "parameters": {
+        "content": "## SOC-01 · Security Onion alert ingest\n**Webhook** `POST /webhook/security-onion/alerts` (header `X-SO-Token`) → **Normalize, enrich & pre-dedup** (ECS / Suricata / Sigma / Elastic Defend / Zeek / YARA → one schema; MITRE ATT&CK tactics, traffic direction, risk 0-100, entity and actor keys, secret redaction) → **Postgres buffer** `soc.ingest_alerts()` in one transaction (exact re-deliveries dropped by `event_uid`, repeats folded into alert groups by `dedup_key`, suppression rules, dead-letter for bad payloads) → **202 Accepted** back to Security Onion.\n\nIf the database is down the webhook answers 500, so ElastAlert retries; nothing is lost.\n**Critical fast path:** newly opened critical / risk ≥ 90 groups → rate-limited Slack heads-up (one per 5 min) → starts the LLM batch analysis right away instead of waiting for the 10-minute schedule.\nSuccessful executions are not stored (high volume); failed ones are, and go to SOC-00.",
+        "width": 1500,
+        "height": 290,
+        "color": 7
+      }
+    },
+    {
+      "id": "c96a3cb0-97d9-5e5f-99e7-026021c9a9a4",
+      "name": "Fast path note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1020,
+        230
+      ],
+      "parameters": {
+        "content": "### Critical fast path\nOnly runs when this request opened a new critical group. `soc.notify_gate()` allows one heads-up per 5 minutes and counts the rest, so an alert storm becomes one message plus the batch report.",
+        "width": 1180,
+        "height": 120,
+        "color": 3
+      }
+    },
+    {
+      "id": "96c31c9c-2c3d-572e-abec-62b573715c06",
+      "name": "Security Onion webhook",
+      "webhookId": "b30e15e3-ef95-5c9e-a26d-6798f948289e",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.3,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "security-onion/alerts",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "eGgQeHEpyqU2CD5b",
+          "name": "SOC webhook token (X-SO-Token)"
+        }
+      }
+    },
+    {
+      "id": "7823fc97-5bda-5f16-9bb1-05280b7b8331",
+      "name": "Normalize, enrich & pre-dedup",
+      "notes": "Normalization, validation, enrichment, correlation keys and fingerprinting. See the comment at the top of the code.",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "/**\n * SOC-01 · Normalize, validate, enrich and pre-deduplicate Security Onion alerts.\n *\n * Accepts any of these webhook bodies:\n *   - one alert document (ElastAlert \"post2\" alerter, SOC actions, curl tests)\n *   - an array of alert documents\n *   - { alerts: [...] } | { events: [...] } | { matches: [...] } | { records: [...] }\n *   - an Elasticsearch search response { hits: { hits: [ { _id, _source } ] } }\n *   - NDJSON text (one JSON document per line)\n *\n * Techniques applied here:\n *   normalization   ECS / Suricata / Sigma / Elastic Defend / Strelka fields -> one flat schema;\n *                   SO detection alerts keep the triggering event under event_data, which fills the context\n *   validation      required fields, sane ports and IPs, size limits; bad records go to the dead-letter table\n *   enrichment      internal vs external IPs, traffic direction, MITRE ATT&CK tactics, risk score 0-100\n *   correlation     entity_key (affected internal asset) and actor_key (the other side) for batch correlation\n *   deduplication   event_uid (exact re-delivery) and dedup_key (same alert pattern), finished in Postgres\n *   redaction       passwords / tokens / API keys in URLs and messages are masked before storage and the LLM\n *\n * Output: ONE item -> one atomic database call (soc.ingest_alerts).\n */\nconst CFG = {\n  source: 'security-onion',\n  maxEventsPerRequest: 5000,\n  maxRawChars: 12000,\n  maxMessage: 600,\n};\n\n// ---------------------------------------------------------------------------- helpers\nconst SEV_WORDS = {\n  informational: 1, info: 1, low: 1, minor: 1,\n  medium: 2, moderate: 2, warning: 2,\n  high: 3, major: 3,\n  critical: 4, severe: 4,\n};\n\nconst TACTIC_NAMES = {\n  reconnaissance: 'Reconnaissance', ta0043: 'Reconnaissance',\n  resource_development: 'Resource Development', ta0042: 'Resource Development',\n  initial_access: 'Initial Access', ta0001: 'Initial Access',\n  execution: 'Execution', ta0002: 'Execution',\n  persistence: 'Persistence', ta0003: 'Persistence',\n  privilege_escalation: 'Privilege Escalation', ta0004: 'Privilege Escalation',\n  defense_evasion: 'Defense Evasion', ta0005: 'Defense Evasion',\n  credential_access: 'Credential Access', ta0006: 'Credential Access',\n  discovery: 'Discovery', ta0007: 'Discovery',\n  lateral_movement: 'Lateral Movement', ta0008: 'Lateral Movement',\n  collection: 'Collection', ta0009: 'Collection',\n  command_and_control: 'Command and Control', ta0011: 'Command and Control',\n  exfiltration: 'Exfiltration', ta0010: 'Exfiltration',\n  impact: 'Impact', ta0040: 'Impact',\n};\n\n// Keyword hints used when an alert carries no explicit ATT&CK tags (typical for Suricata).\n// A hint marked 'network' is skipped for host-based detections (HOST_SOURCES).\nconst TACTIC_HINTS = [\n  ['Reconnaissance', /\\b(SCAN|SCANNER|NMAP|MASSCAN|ZMAP|PORT ?SCAN|RECON|SWEEP|PROBE)\\b|attempted-recon|network-scan/i],\n  ['Initial Access', /\\b(EXPLOIT|SHELLCODE|OVERFLOW|RCE|SQL ?INJECTION|XSS|TRAVERSAL|LOG4J|WEBSHELL)\\b|CVE-\\d{4}-\\d+|web-application-attack|attempted-admin|attempted-user/i],\n  ['Execution', /\\b(POWERSHELL|CMD\\.EXE|WSCRIPT|CSCRIPT|MSHTA|RUNDLL32|REGSVR32|REVERSE SHELL|COMMAND EXECUTION)\\b/i],\n  ['Persistence', /\\b(PERSISTENCE|RUN ?KEY|SCHEDULED TASK|SCHTASKS|SERVICE INSTALL|CRONTAB|AUTORUN|STARTUP FOLDER)\\b/i],\n  ['Privilege Escalation', /\\b(PRIVILEGE ESCALATION|PRIV ?ESC|UAC BYPASS|SETUID|SUDO)\\b/i],\n  ['Defense Evasion', /\\b(EVASION|OBFUSCAT\\w*|TIMESTOMP|PROCESS HOLLOW\\w*|LOG CLEAR\\w*|DISABLE\\w* (DEFENDER|ANTIVIRUS|FIREWALL))\\b/i],\n  ['Credential Access', /\\b(BRUTE ?FORCE|PASSWORD SPRAY|CREDENTIAL|MIMIKATZ|LSASS|KERBEROAST\\w*|HASHDUMP|LOGIN FAIL\\w*|AUTHENTICATION FAIL\\w*)\\b/i],\n  ['Discovery', /\\b(DISCOVERY|ENUMERAT\\w*|WHOAMI|NET USER|NET GROUP|LDAP QUERY|SHARE ENUM\\w*)\\b/i],\n  ['Lateral Movement', /\\b(LATERAL|PSEXEC|WMIEXEC|SMBEXEC|WINRM|PASS THE HASH|REMOTE SERVICE)\\b/i],\n  ['Command and Control', /\\b(CNC|C2|BOTNET|BEACON\\w*|COBALT ?STRIKE|SLIVER|METERPRETER|RAT|DGA|COMMAND AND CONTROL)\\b|command-and-control/i],\n  // Suricata names malware traffic \"ET MALWARE ...\" (\"A Network Trojan was detected\"). On a host, a\n  // malware file (Elastic Defend \"Malware Prevention Alert\") says nothing about C2 traffic.\n  ['Command and Control', /\\b(TROJAN|MALWARE)\\b|trojan-activity/i, 'network'],\n  ['Exfiltration', /\\b(EXFIL\\w*|DATA LEAK|DNS TUNNEL\\w*)\\b/i],\n  ['Impact', /\\b(RANSOM\\w*|WIPER|DDOS|DENIAL OF SERVICE|COINMINER|CRYPTO ?MIN\\w*)\\b/i],\n];\n\n// Informational / protocol-anomaly rules: still buffered, but scored lower.\nconst NOISY_RULE = /^(ET INFO|ET POLICY|GPL ICMP_INFO|ET DNS Query|SURICATA (STREAM|TCPv4|UDPv4|ICMPv4|IPv4|IPv6|Applayer|TLS|HTTP|SMTP|FRAG|QUIC))/i;\n\nconst REDACTIONS = [\n  [/((?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|session(?:id)?|jwt)\\s*[=:]\\s*)([^\\s&\"';,]+)/gi, '$1[REDACTED]'],\n  [/(authorization\\s*:\\s*(?:basic|bearer)\\s+)[A-Za-z0-9._~+\\/=-]+/gi, '$1[REDACTED]'],\n  [/(\\/\\/[^\\/\\s:@]+:)[^@\\s\\/]+@/g, '$1[REDACTED]@'],\n];\nconst redact = (s) => (typeof s === 'string' ? REDACTIONS.reduce((acc, [re, rep]) => acc.replace(re, rep), s) : s);\n// Field names whose values are always secrets (checked on the last segment of dotted keys).\nconst SECRET_KEY = /^(password|passwd|pwd|secret|client_secret|token|access_token|refresh_token|id_token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|authorization|proxy-authorization|cookie|set-cookie|session[_-]?id)$/i;\n/** Deep copy with secrets masked, used for everything that is stored (raw copy, dead letter). */\nfunction scrub(value, depth = 0) {\n  if (depth > 16) return '[TRUNCATED]';\n  if (typeof value === 'string') return redact(value);\n  if (Array.isArray(value)) return value.map((v) => scrub(v, depth + 1));\n  if (value && typeof value === 'object') {\n    const out = {};\n    for (const [k, v] of Object.entries(value)) out[k] = SECRET_KEY.test(k.split('.').pop()) ? '[REDACTED]' : scrub(v, depth + 1);\n    return out;\n  }\n  return value;\n}\n\n/** All values at a dotted path. Handles nested objects, literal dotted keys (\"rule.name\") and arrays. */\nfunction getAll(obj, path) {\n  const out = [];\n  const walk = (o, parts) => {\n    if (o === undefined || o === null) return;\n    if (Array.isArray(o)) { for (const x of o) walk(x, parts); return; }\n    if (parts.length === 0) { out.push(o); return; }\n    if (typeof o !== 'object') return;\n    for (let i = parts.length; i >= 1; i--) {\n      const key = parts.slice(0, i).join('.');\n      if (Object.prototype.hasOwnProperty.call(o, key)) walk(o[key], parts.slice(i));\n    }\n  };\n  walk(obj, path.split('.'));\n  return out;\n}\nfunction first(obj, paths) {\n  for (const p of paths) {\n    for (const v of getAll(obj, p)) {\n      if (v !== undefined && v !== null && v !== '' && typeof v !== 'object') return v;\n    }\n  }\n  return undefined;\n}\n// Security Onion detection alerts (Sigma and other ElastAlert-based rules) store the event that\n// triggered them under event_data. The alert itself decides rule, severity and source type; the\n// context (addresses, user, host, process, message) falls back to the nested event.\nconst NESTED_EVENT = 'event_data';\nconst withNested = (paths) => [...paths, ...paths.map((p) => NESTED_EVENT + '.' + p)];\nfunction allValues(obj, paths, limit = 40) {\n  const out = [];\n  for (const p of paths) for (const v of getAll(obj, p)) {\n    if (v !== undefined && v !== null && v !== '' && typeof v !== 'object') out.push(String(v));\n  }\n  return [...new Set(out)].slice(0, limit);\n}\nfunction clean(v, max = 255) {\n  if (v === undefined || v === null) return null;\n  let s = typeof v === 'string' ? v : String(v);\n  s = s.replace(/[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F]/g, ' ').replace(/\\s+/g, ' ').trim();\n  if (!s) return null;\n  return s.length > max ? s.slice(0, max - 1) + '…' : s;\n}\nfunction toIso(v) {\n  if (v === undefined || v === null || v === '') return null;\n  const d = typeof v === 'number' ? new Date(v > 1e12 ? v : v * 1000) : new Date(String(v));\n  return Number.isNaN(d.getTime()) ? null : d.toISOString();\n}\nfunction toPort(v) {\n  const n = Number(v);\n  return Number.isInteger(n) && n >= 0 && n <= 65535 ? n : null;\n}\nfunction parseIPv4(s) {\n  const m = /^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$/.exec(s);\n  if (!m) return null;\n  const o = m.slice(1).map(Number);\n  if (o.some((x) => x > 255)) return null;\n  return ((o[0] << 24) >>> 0) + (o[1] << 16) + (o[2] << 8) + o[3];\n}\nconst V4_INTERNAL = [['10.0.0.0', 8], ['172.16.0.0', 12], ['192.168.0.0', 16], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16]]\n  .map(([net, bits]) => [parseIPv4(net), bits]);\nfunction inNet(ip, [net, bits]) {\n  const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;\n  return ((ip & mask) >>> 0) === ((net & mask) >>> 0);\n}\nfunction classifyIp(raw) {\n  if (raw === undefined || raw === null) return null;\n  let s = String(raw).trim();\n  if (!s) return null;\n  if (s.startsWith('[') && s.endsWith(']')) s = s.slice(1, -1);\n  const zone = s.indexOf('%');\n  if (zone > 0) s = s.slice(0, zone);\n  const v4 = parseIPv4(s);\n  if (v4 !== null) return { ip: s, internal: V4_INTERNAL.some((n) => inNet(v4, n)) };\n  const lower = s.toLowerCase();\n  const mapped = /^::ffff:(\\d+\\.\\d+\\.\\d+\\.\\d+)$/.exec(lower);\n  if (mapped) return classifyIp(mapped[1]);\n  if (lower.includes(':') && lower.length <= 45 && /^[0-9a-f:.]+$/.test(lower)) {\n    const head = parseInt(lower.split(':')[0] || '0', 16) || 0;\n    const internal = lower === '::1' || (head & 0xfe00) === 0xfc00 || (head & 0xffc0) === 0xfe80;\n    return { ip: lower, internal };\n  }\n  return null;\n}\nfunction directionOf(src, dst) {\n  if (src && dst) {\n    if (src.internal && dst.internal) return 'lateral';\n    if (!src.internal && dst.internal) return 'inbound';\n    if (src.internal && !dst.internal) return 'outbound';\n    return 'external';\n  }\n  return 'unknown';\n}\n/** Fast 2x53-bit string hash for fingerprints (no crypto module needed in the n8n sandbox). */\nfunction cyrb53(str, seed) {\n  let h1 = 0xdeadbeef ^ seed;\n  let h2 = 0x41c6ce57 ^ seed;\n  for (let i = 0; i < str.length; i++) {\n    const ch = str.charCodeAt(i);\n    h1 = Math.imul(h1 ^ ch, 2654435761);\n    h2 = Math.imul(h2 ^ ch, 1597334677);\n  }\n  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);\n  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);\n  return 4294967296 * (2097151 & h2) + (h1 >>> 0);\n}\nconst fingerprint = (s) => cyrb53(s, 1).toString(16).padStart(14, '0') + cyrb53(s, 7).toString(16).padStart(14, '0');\n\n// ---------------------------------------------------------------------------- body -> documents\nfunction extractEvents(body) {\n  if (body === undefined || body === null || body === '') return [];\n  if (typeof body === 'string') {\n    const text = body.trim();\n    if (!text) return [];\n    try {\n      return extractEvents(JSON.parse(text));\n    } catch (e) {\n      const out = [];\n      for (const line of text.split(/\\r?\\n/)) {\n        const l = line.trim();\n        if (!l) continue;\n        try { out.push(JSON.parse(l)); } catch (e2) { out.push({ __unparsable: l.slice(0, 2000) }); }\n      }\n      return out;\n    }\n  }\n  if (Array.isArray(body)) return body.flatMap((b) => (Array.isArray(b) ? b : [b]));\n  if (typeof body === 'object') {\n    if (body.hits && Array.isArray(body.hits.hits)) return body.hits.hits;\n    for (const k of ['alerts', 'events', 'matches', 'records']) if (Array.isArray(body[k])) return body[k];\n    return [body];\n  }\n  return [{ __unparsable: String(body).slice(0, 2000) }];\n}\nfunction unwrap(e) {\n  if (e && typeof e === 'object' && e._source && typeof e._source === 'object') {\n    return Object.assign({}, e._source, { _id: e._id, _index: e._index });\n  }\n  return e;\n}\nfunction excerpt(doc) {\n  try {\n    const clean = scrub(doc);\n    const s = JSON.stringify(clean);\n    return s === undefined || s.length <= 4000 ? clean : { excerpt: s.slice(0, 4000), original_size: s.length };\n  } catch (e) {\n    return { excerpt: redact(String(doc)).slice(0, 4000) };\n  }\n}\nfunction trimRaw(doc) {\n  const clean = scrub(doc);\n  const s = JSON.stringify(clean);\n  if (s.length <= CFG.maxRawChars) return clean;\n  return { _truncated: true, _original_size: s.length, keys: Object.keys(doc).slice(0, 80), excerpt: s.slice(0, CFG.maxRawChars - 600) };\n}\n\n// ---------------------------------------------------------------------------- classification\nfunction sourceTypeOf(doc) {\n  const module = String(first(doc, ['event.module']) || '').toLowerCase();\n  const dataset = String(first(doc, ['event.dataset']) || '').toLowerCase();\n  if (module.includes('suricata') || first(doc, ['alert.signature_id', 'rule.gid']) !== undefined) return 'suricata';\n  if (module.includes('strelka') || dataset.includes('strelka') || dataset.includes('yara')) return 'yara';\n  if (module === 'endpoint' || dataset.startsWith('endpoint.')) return 'endpoint';\n  if (module.includes('sigma') || dataset.includes('detections') || module === 'elastalert'\n      || first(doc, ['sigma_level', 'rule.level']) !== undefined) return 'sigma';\n  if (module === 'zeek' || dataset.startsWith('zeek')) return 'zeek';\n  if (module.includes('playbook')) return 'playbook';\n  if (first(doc, ['kibana.alert.rule.name']) !== undefined) return 'elastic-rule';\n  return 'other';\n}\nfunction severityOf(doc) {\n  // Most specific label first: SO 3.x Sigma detections carry sigma_level and use a 1-5 event.severity.\n  const label = first(doc, ['sigma_level', 'kibana.alert.severity', 'event.severity_label', 'rule.level', 'alert.severity_label', 'level']);\n  if (typeof label === 'string' && SEV_WORDS[label.toLowerCase()] !== undefined) return { sev: SEV_WORDS[label.toLowerCase()], inferred: false };\n  const es = Number(first(doc, ['event.severity']));\n  if (Number.isFinite(es) && es >= 1) {\n    if (es <= 4) return { sev: Math.round(es), inferred: false };                       // Security Onion: 1 low .. 4 critical\n    if (es === 5) return { sev: 4, inferred: false };                                   // SO Sigma detections: 5 = critical\n    return { sev: es >= 90 ? 4 : es >= 70 ? 3 : es >= 40 ? 2 : 1, inferred: false };   // 0-100 scales (Elastic Defend)\n  }\n  const prio = Number(first(doc, ['alert.severity', 'rule.severity']));                    // Suricata priority: 1 = most severe\n  if (Number.isFinite(prio) && prio >= 1) return { sev: prio === 1 ? 3 : prio === 2 ? 2 : 1, inferred: false };\n  const risk = Number(first(doc, ['kibana.alert.risk_score', 'event.risk_score', 'risk_score']));\n  if (Number.isFinite(risk)) return { sev: risk >= 90 ? 4 : risk >= 70 ? 3 : risk >= 40 ? 2 : 1, inferred: false };\n  return { sev: 2, inferred: true };\n}\nconst HOST_SOURCES = new Set(['endpoint', 'yara']);\nfunction mitreOf(doc, text, sourceType) {\n  const tactics = new Set();\n  const techniques = new Set();\n  const values = allValues(doc, ['tags', 'rule.tags', 'sigma.tags', 'threat.technique.id', 'threat.technique.subtechnique.id',\n    'threat.tactic.name', 'threat.tactic.id', 'kibana.alert.rule.threat.technique.id', 'kibana.alert.rule.threat.tactic.name'], 80);\n  for (const raw of values) {\n    const s = raw.trim();\n    let m = /^(?:attack\\.)?(t\\d{4}(?:\\.\\d{3})?)$/i.exec(s);\n    if (m) { techniques.add(m[1].toUpperCase()); continue; }\n    m = /^attack\\.([a-z_-]+)$/i.exec(s);\n    const key = (m ? m[1] : s).toLowerCase().replace(/[\\s-]+/g, '_');\n    if (TACTIC_NAMES[key]) tactics.add(TACTIC_NAMES[key]);\n  }\n  for (const [name, re, scope] of TACTIC_HINTS) {\n    if (scope === 'network' && HOST_SOURCES.has(sourceType)) continue;\n    if (re.test(text)) tactics.add(name);\n  }\n  return { tactics: [...tactics], techniques: [...techniques].slice(0, 20) };\n}\nfunction riskOf(sev, text, direction, sourceType, tactics, noisy) {\n  let r = [0, 15, 35, 60, 80][sev];\n  if (/EXPLOIT|CVE-\\d|SHELLCODE|RCE|INJECTION|WEBSHELL|web-application-attack|attempted-admin/i.test(text) && direction !== 'outbound') r += 10;\n  if (/TROJAN|MALWARE|CNC|\\bC2\\b|BOTNET|BACKDOOR|RANSOM|COBALT|METERPRETER|trojan-activity/i.test(text)) r += 12;\n  if ((sourceType === 'endpoint' || sourceType === 'sigma' || sourceType === 'yara') && sev >= 3) r += 5;\n  if (tactics.includes('Command and Control') && direction === 'outbound') r += 5;\n  if (noisy) r -= 15;\n  return Math.max(1, Math.min(100, r));\n}\n\n// ---------------------------------------------------------------------------- one document -> one alert\nfunction normalize(doc) {\n  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return { reject: 'not_an_object' };\n  if (doc.__unparsable !== undefined) return { reject: 'invalid_json' };\n\n  const sourceType = sourceTypeOf(doc);\n  // The triggering event's time (when the activity happened) beats the detection's own timestamp.\n  const ts = toIso(first(doc, [NESTED_EVENT + '.@timestamp', '@timestamp', 'timestamp', 'event.created', 'event.ingested', 'alert_time', 'match_time']));\n  let ruleName = clean(first(doc, ['rule.name', 'alert.signature', 'kibana.alert.rule.name', 'signature', 'rule.title', 'rule_name', 'title']), 300);\n  // Elastic Defend malware, memory-threat and ransomware alerts have no rule.name: their message is the title.\n  if (!ruleName && sourceType === 'endpoint') {\n    const title = first(doc, ['message']);\n    if (typeof title === 'string' && title.length <= 120) ruleName = clean(redact(title), 120);\n  }\n  const rawMessage = first(doc, withNested(['message', 'summary', 'description', 'event.reason']));\n  const cmdLine = clean(redact(first(doc, withNested(['process.command_line', 'process.args']))), 300);\n  let message = clean(redact(rawMessage), CFG.maxMessage);\n  if (message && message.startsWith('{') && sourceType === 'suricata') message = null; // SO stores the raw EVE JSON here\n  if (!message && cmdLine) message = 'cmd: ' + cmdLine;\n  if (!ts && !ruleName && !message) return { reject: 'missing_required_fields' };\n\n  const ruleId = clean(first(doc, ['rule.uuid', 'rule.id', 'alert.signature_id', 'kibana.alert.rule.uuid', 'rule.sid', 'sid']), 120);\n  const category = clean(first(doc, ['rule.category', 'alert.category', 'rule.classtype']), 120);\n  const ruleset = clean(first(doc, ['rule.ruleset']), 80);\n  const { sev, inferred } = severityOf(doc);\n\n  const src = classifyIp(first(doc, withNested(['source.ip', 'src_ip', 'client.ip', 'source.address'])));\n  const dst = classifyIp(first(doc, withNested(['destination.ip', 'dest_ip', 'dst_ip', 'server.ip', 'destination.address'])));\n  const srcPort = toPort(first(doc, withNested(['source.port', 'src_port', 'client.port'])));\n  const dstPort = toPort(first(doc, withNested(['destination.port', 'dest_port', 'dst_port', 'server.port'])));\n  const protocol = clean(first(doc, withNested(['network.transport', 'proto', 'network.protocol'])), 20);\n  const direction = directionOf(src, dst);\n\n  const observerName = clean(first(doc, withNested(['observer.name', 'observer.hostname', 'sensor.name'])), 255);\n  let hostName = clean(first(doc, withNested(['host.name', 'host.hostname', 'agent.hostname', 'winlog.computer_name'])), 255);\n  let observer = observerName;\n  // For network alerts host.name is the Security Onion sensor, not the affected asset.\n  if (sourceType === 'suricata' || sourceType === 'zeek' || (hostName && observerName && hostName.toLowerCase() === observerName.toLowerCase())) {\n    observer = observer || hostName;\n    hostName = null;\n  }\n  // The host's own (internal) address lets the batch correlator join network alerts, keyed by IP,\n  // with host alerts, keyed by name.\n  let hostIp = null;\n  let hostIps = [];\n  if (hostName) {\n    hostIps = allValues(doc, withNested(['host.ip', 'agent.ip']), 10).map(classifyIp).filter(Boolean);\n    const pickIp = hostIps.find((x) => x.internal && x.ip.includes('.')) || hostIps.find((x) => x.internal);\n    hostIp = pickIp ? pickIp.ip : null;\n  }\n  const userName = clean(first(doc, withNested(['user.name', 'user.target.name', 'winlog.event_data.TargetUserName', 'winlog.event_data.SubjectUserName', 'source.user.name'])), 120);\n  const processName = clean(first(doc, withNested(['process.name', 'process.executable'])), 200);\n  const fileName = clean(first(doc, withNested(['file.name', 'file.path'])), 255);\n  const fileHash = clean(first(doc, withNested(['file.hash.sha256', 'hash.sha256', 'process.hash.sha256', 'file.hash.sha1', 'file.hash.md5'])), 128);\n  const domain = clean(first(doc, withNested(['destination.domain', 'url.domain', 'http.hostname', 'http.virtual_host', 'dns.question.name', 'dns.query.name', 'tls.server_name', 'ssl.server_name'])), 255);\n  const url = clean(redact(first(doc, withNested(['url.original', 'url.full', 'http.url', 'http.uri', 'url.path']))), 300);\n  const communityId = clean(first(doc, withNested(['network.community_id', 'community_id'])), 80);\n  const tags = allValues(doc, ['tags'], 20).map((t) => t.slice(0, 60));\n  if (inferred) tags.push('severity:inferred');\n  const origin = clean(first(doc, [NESTED_EVENT + '.event.dataset']), 60);\n  if (origin) tags.push('origin:' + origin);\n\n  const text = [ruleName, category, message].filter(Boolean).join(' ');\n  const { tactics, techniques } = mitreOf(doc, text, sourceType);\n  const noisy = NOISY_RULE.test(ruleName || '');\n  const risk = riskOf(sev, text, direction, sourceType, tactics, noisy);\n  if (noisy) tags.push('noise:informational');\n\n  // Correlation keys: the internal asset affected, and the other side of the conversation.\n  let entityKey = hostName ? 'host:' + hostName.toLowerCase() : null;\n  let actorKey = null;\n  if (src || dst) {\n    if (direction === 'outbound') { entityKey = entityKey || 'ip:' + src.ip; actorKey = 'ip:' + dst.ip; }\n    else if (direction === 'inbound' || direction === 'lateral' || direction === 'external') { entityKey = entityKey || 'ip:' + dst.ip; actorKey = 'ip:' + src.ip; }\n    else {\n      const one = src || dst;\n      entityKey = entityKey || 'ip:' + one.ip;\n      // A host alert with only a remote source (logins, web requests): that source is the other side.\n      const local = src && (hostIps.some((x) => x.ip === src.ip) || src.ip.startsWith('127.') || src.ip === '::1');\n      if (hostName && src && !dst && !local) actorKey = 'ip:' + src.ip;\n    }\n  }\n\n  // Exact identity of this event (re-deliveries are dropped in Postgres).\n  const esId = first(doc, ['_id']);\n  const eventId = first(doc, ['event.id', 'kibana.alert.uuid', 'alert.uuid']);\n  const eventUid = esId !== undefined ? 'es:' + String(esId).slice(0, 200)\n    : eventId !== undefined ? 'id:' + String(eventId).slice(0, 200)\n      : 'fp:' + fingerprint(JSON.stringify([ts, ruleId, ruleName, src && src.ip, srcPort, dst && dst.ip, dstPort, protocol, hostName, userName, processName, communityId, message && message.slice(0, 200)]));\n\n  // Pattern identity: same rule + same parties (+ same destination port, except for scans).\n  const scanLike = tactics.includes('Reconnaissance') || /\\bSCAN\\b/i.test(ruleName || '');\n  const dedupKey = [sourceType, ruleId || ruleName || 'unknown-rule', src ? src.ip : '', dst ? dst.ip : '',\n    scanLike ? '*' : (dstPort === null ? '' : dstPort), protocol || '', hostName || '', userName || '', processName || '', fileHash || '']\n    .map((v) => String(v).toLowerCase()).join('|').slice(0, 600);\n\n  return {\n    alert: {\n      event_uid: eventUid,\n      event_time: ts || new Date().toISOString(),\n      dedup_key: dedupKey,\n      source_type: sourceType,\n      event_module: clean(first(doc, ['event.module']), 60),\n      event_dataset: clean(first(doc, ['event.dataset']), 80),\n      rule_name: ruleName,\n      rule_id: ruleId,\n      rule_category: category,\n      ruleset,\n      severity: sev,\n      risk_score: risk,\n      src_ip: src ? src.ip : null,\n      src_port: srcPort,\n      dst_ip: dst ? dst.ip : null,\n      dst_port: dstPort,\n      protocol: protocol ? protocol.toLowerCase() : null,\n      direction,\n      host_name: hostName,\n      host_ip: hostIp,\n      user_name: userName,\n      process_name: processName,\n      file_name: fileName,\n      file_hash: fileHash,\n      domain,\n      url,\n      observer,\n      community_id: communityId,\n      entity_key: entityKey,\n      actor_key: actorKey,\n      mitre_tactics: tactics,\n      mitre_techniques: techniques,\n      tags,\n      message,\n      raw: trimRaw(doc),\n    },\n  };\n}\n\n// ---------------------------------------------------------------------------- main\nconst items = $input.all();\nconst alerts = [];\nconst rejects = [];\nconst seen = new Set();\nlet received = 0;\nlet duplicatesInRequest = 0;\nconst shapes = new Set();\n\nfor (const item of items) {\n  const j = item.json || {};\n  const body = Object.prototype.hasOwnProperty.call(j, 'body') ? j.body : j;\n  shapes.add(Array.isArray(body) ? 'array' : (body && typeof body === 'object' && body.hits) ? 'es_hits' : typeof body);\n  for (const rawDoc of extractEvents(body)) {\n    received += 1;\n    if (alerts.length + rejects.length >= CFG.maxEventsPerRequest) {\n      rejects.push({ reason: 'request_limit_exceeded', payload: excerpt(rawDoc) });\n      continue;\n    }\n    const result = normalize(unwrap(rawDoc));\n    if (result.reject) { rejects.push({ reason: result.reject, payload: excerpt(rawDoc) }); continue; }\n    if (seen.has(result.alert.event_uid)) { duplicatesInRequest += 1; continue; }\n    seen.add(result.alert.event_uid);\n    alerts.push(result.alert);\n  }\n}\nif (received === 0) rejects.push({ reason: 'empty_body', payload: null });\n\nconst headers = (items[0] && items[0].json && items[0].json.headers) || {};\nreturn [{\n  json: {\n    source: CFG.source,\n    received,\n    alerts,\n    rejects,\n    meta: {\n      user_agent: clean(headers['user-agent'], 200),\n      forwarded_for: clean(headers['x-forwarded-for'], 200),\n      content_length: Number(headers['content-length']) || null,\n      body_shapes: [...shapes],\n      duplicates_in_request: duplicatesInRequest,\n      n8n_execution_id: $execution.id,\n    },\n  },\n}];\n"
+      }
+    },
+    {
+      "id": "f8027b15-4aea-5ae1-abf2-a79a9a77d325",
+      "name": "Buffer in Postgres (dedup + group)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.9,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "position": [
+        480,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT soc.ingest_alerts($1::jsonb, $2::jsonb, $3::int, $4::text, $5::jsonb) AS result;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify($json.alerts) }},{{ JSON.stringify($json.rejects) }},{{ $json.received }},{{ $json.source }},{{ JSON.stringify($json.meta) }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "rZL6t3QV0QmI03hX",
+          "name": "SOC Postgres buffer"
+        }
+      }
+    },
+    {
+      "id": "46b8d397-7317-5aa3-a218-784be73b489d",
+      "name": "202 Accepted",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        720,
+        0
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { status: 'accepted', request_id: $json.result.request_id, received: $json.result.received, new_events: $json.result.new_events, duplicates: $json.result.duplicates, suppressed: $json.result.suppressed, rejected: $json.result.rejected, groups_created: $json.result.groups_created, groups_merged: $json.result.groups_merged } }}",
+        "options": {
+          "responseCode": 202
+        }
+      }
+    },
+    {
+      "id": "317601da-46f5-5abc-af8a-f89b50cd6e68",
+      "name": "New alert groups",
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [
+        960,
+        0
+      ],
+      "parameters": {
+        "fieldToSplitOut": "result.new_groups",
+        "include": "noOtherFields",
+        "options": {}
+      }
+    },
+    {
+      "id": "2af8fe86-89b3-5982-87af-457e42dc5a63",
+      "name": "Critical only",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2.4,
+      "position": [
+        1180,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "b8890d8c-55ef-564a-be02-b79d51438f0a",
+              "leftValue": "={{ $json.severity }}",
+              "rightValue": 4,
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              }
+            },
+            {
+              "id": "ae89718a-f698-5a7d-899f-80d229ae5f4d",
+              "leftValue": "={{ $json.risk_score }}",
+              "rightValue": 90,
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              }
+            }
+          ],
+          "combinator": "or"
+        },
+        "looseTypeValidation": false,
+        "options": {}
+      }
+    },
+    {
+      "id": "75b25df7-0c29-5207-a816-113e840a4e01",
+      "name": "Collect critical signals",
+      "type": "n8n-nodes-base.aggregate",
+      "typeVersion": 1,
+      "position": [
+        1400,
+        0
+      ],
+      "parameters": {
+        "aggregate": "aggregateAllItemData",
+        "destinationFieldName": "critical",
+        "include": "allFields",
+        "options": {}
+      }
+    },
+    {
+      "id": "e45be986-e58f-5eba-9cee-efbd61e3910c",
+      "name": "Rate limit (notify gate)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.9,
+      "position": [
+        1620,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT soc.notify_gate('critical-fastpath', 300, $1::int) AS gate;",
+        "options": {
+          "queryReplacement": "={{ $json.critical.length }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "rZL6t3QV0QmI03hX",
+          "name": "SOC Postgres buffer"
+        }
+      }
+    },
+    {
+      "id": "36f21f0e-4d3c-559e-a6c5-7f2d47eef64d",
+      "name": "Heads-up allowed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1840,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "b51b3aba-172c-5a36-86f6-5ec6cccd5140",
+              "leftValue": "={{ $json.gate.allowed }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": false,
+        "options": {}
+      }
+    },
+    {
+      "id": "758e7cb3-1665-5599-9f5f-18e7b9e40d94",
+      "name": "Slack heads-up",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.7,
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000,
+      "onError": "continueRegularOutput",
+      "position": [
+        2080,
+        -100
+      ],
+      "parameters": {
+        "authentication": "accessToken",
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "",
+          "mode": "id"
+        },
+        "messageType": "text",
+        "text": "={{ ':rotating_light: *Critical detection from Security Onion* — AI triage of the full batch follows in the next report.\\n' + $('Collect critical signals').first().json.critical.slice(0, 5).map(g => '• *' + String((g.rule_name ?? 'unknown rule') ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') + '* · ' + String((g.host_name ?? ((g.src_ip ?? '?') + ' → ' + (g.dst_ip ?? '?'))) ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') + ' · risk ' + g.risk_score + (g.event_count > 1 ? ' · ' + g.event_count + ' alerts' : '')).join('\\n') + ($('Collect critical signals').first().json.critical.length > 5 ? '\\n…and ' + ($('Collect critical signals').first().json.critical.length - 5) + ' more critical signal(s)' : '') + ($json.gate.suppressed_since_last > 0 ? '\\n_' + $json.gate.suppressed_since_last + ' more critical signal(s) arrived during the last quiet period; they are in the batch queue._' : '') }}",
+        "otherOptions": {
+          "includeLinkToWorkflow": false,
+          "unfurl_links": false,
+          "unfurl_media": false
+        }
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "xAC7ztPBbmfpfG7A",
+          "name": "SOC Slack bot"
+        }
+      },
+      "webhookId": "809942b0-0ab2-4208-9005-e55720faaa69"
+    },
+    {
+      "id": "01039956-172e-559c-a4a9-a0a18dcc888a",
+      "name": "Start LLM analysis now",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "onError": "continueRegularOutput",
+      "position": [
+        2320,
+        -100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://localhost:5678/webhook/soc/analysis/run",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "eGgQeHEpyqU2CD5b",
+          "name": "SOC webhook token (X-SO-Token)"
+        }
+      }
+    },
+    {
+      "id": "4a0fa533-706c-5717-880a-43ebbb95d707",
+      "name": "Slack setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        2060,
+        -460
+      ],
+      "parameters": {
+        "content": "### Slack setup — before going live\nSet **Channel** on *Slack heads-up* to your Slack **channel ID** (starts with a capital **C**), not the `#name`. In Slack: open the channel → **View channel details** → the ID is at the bottom.\n\nThen make Slack accept the post:\n1. Paste a real bot token + signing secret into the **SOC Slack bot** credential.\n2. Invite the bot to that channel: `/invite @your-bot`.\n3. The bot token needs the `chat:write` scope.\n\n`channel_not_found` means the bot is not in the channel, or a `#name` was used instead of the ID. The field is blank in the repo on purpose; a re-run of deploy.mjs keeps the ID already set in n8n.",
+        "width": 460,
+        "height": 340,
+        "color": 3
+      }
+    }
+  ],
+  "connections": {
+    "Security Onion webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalize, enrich & pre-dedup",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize, enrich & pre-dedup": {
+      "main": [
+        [
+          {
+            "node": "Buffer in Postgres (dedup + group)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Buffer in Postgres (dedup + group)": {
+      "main": [
+        [
+          {
+            "node": "202 Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "202 Accepted": {
+      "main": [
+        [
+          {
+            "node": "New alert groups",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "New alert groups": {
+      "main": [
+        [
+          {
+            "node": "Critical only",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Critical only": {
+      "main": [
+        [
+          {
+            "node": "Collect critical signals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Collect critical signals": {
+      "main": [
+        [
+          {
+            "node": "Rate limit (notify gate)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rate limit (notify gate)": {
+      "main": [
+        [
+          {
+            "node": "Heads-up allowed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Heads-up allowed?": {
+      "main": [
+        [
+          {
+            "node": "Slack heads-up",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack heads-up": {
+      "main": [
+        [
+          {
+            "node": "Start LLM analysis now",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "saveExecutionProgress": false,
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "none",
+    "executionTimeout": 120,
+    "errorWorkflow": "Q9ybE7Of0qQSjPGB",
+    "timezone": "America/New_York",
+    "executionOrder": "v1",
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "tags": [
+    {
+      "name": "SOC pipeline"
+    }
+  ]
+}

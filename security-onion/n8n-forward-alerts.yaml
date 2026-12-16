@@ -1,0 +1,34 @@
+# ElastAlert 2 rule: forward every Security Onion alert to the n8n SOC pipeline
+# (n8n normalizes, deduplicates, buffers in Postgres, batches to a local LLM, reports to Slack).
+# Installed on the SO manager as /opt/so/rules/elastalert/custom/n8n-forward-alerts.yaml
+# (owner 933:933, mode 640), outside rules/, which SOC Detections manages.
+# install-on-so.sh fills in the n8n URL, the addresses and the X-SO-Token header value.
+name: n8n SOC pipeline - forward alerts
+description: Sends each new Security Onion alert to n8n for triage.
+type: any
+index: .ds-logs-*
+filter:
+  - query:
+      query_string:
+        # Suricata and Sigma alerts are tagged "alert". Elastic Defend alerts are tagged "alerts",
+        # so they are matched by their dataset instead.
+        # Suricata sees this rule's own POSTs to n8n. Forwarding alerts about that traffic starts a
+        # feedback loop, so alerts between SO and the n8n webhook are left out.
+        query: '(tags:alert OR event.dataset:endpoint.alerts) AND NOT ((source.ip:"__SO_IP__" AND destination.ip:"__N8N_IP__" AND destination.port:__N8N_PORT__) OR (source.ip:"__N8N_IP__" AND source.port:__N8N_PORT__ AND destination.ip:"__SO_IP__"))'
+realert:
+  seconds: 0
+run_every:
+  minutes: 1
+query_delay:
+  seconds: 30
+buffer_time:
+  minutes: 5
+max_query_size: 5000
+alert:
+  - post2
+http_post2_url: __N8N_URL__
+http_post2_headers:
+  # Not python-requests' default user agent, which ET INFO rule 2017515 flags on every forward.
+  User-Agent: SecurityOnion-ElastAlert-n8n
+  X-SO-Token: __N8N_TOKEN__
+http_post2_timeout: 30

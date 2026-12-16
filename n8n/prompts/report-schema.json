@@ -1,0 +1,65 @@
+{
+  "type": "object",
+  "properties": {
+    "analyst_notes": { "type": "string", "description": "Short private reasoning, max 80 words" },
+    "overall_risk": { "type": "string", "description": "critical | high | medium | low | informational" },
+    "confidence": { "type": "string", "description": "high | medium | low" },
+    "executive_summary": { "type": "string", "description": "2-4 sentences for the SOC lead" },
+    "key_findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "title": { "type": "string" },
+          "severity": { "type": "string", "description": "critical | high | medium | low" },
+          "assessment": { "type": "string", "description": "likely_malicious | needs_investigation | likely_benign" },
+          "signals": { "type": "array", "items": { "type": "string" }, "description": "signal ids such as G1" },
+          "entities": { "type": "array", "items": { "type": "string" } },
+          "mitre": { "type": "array", "items": { "type": "string" } },
+          "explanation": { "type": "string" }
+        },
+        "required": ["title", "severity", "explanation"]
+      }
+    },
+    "correlated_incidents": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string" },
+          "attack_stage": { "type": "string" },
+          "entities": { "type": "array", "items": { "type": "string" } },
+          "signals": { "type": "array", "items": { "type": "string" } },
+          "narrative": { "type": "string" }
+        },
+        "required": ["name", "narrative"]
+      }
+    },
+    "recommendations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "priority": { "type": "string", "description": "P1 | P2 | P3" },
+          "action": { "type": "string" },
+          "target": { "type": "string" },
+          "rationale": { "type": "string" }
+        },
+        "required": ["priority", "action"]
+      }
+    },
+    "false_positive_candidates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "signal": { "type": "string" },
+          "reason": { "type": "string" }
+        },
+        "required": ["signal", "reason"]
+      }
+    },
+    "iocs": { "type": "array", "items": { "type": "string" }, "description": "IPs, domains, hashes or URLs worth hunting or blocking" }
+  },
+  "required": ["overall_risk", "confidence", "executive_summary", "key_findings", "recommendations"]
+}

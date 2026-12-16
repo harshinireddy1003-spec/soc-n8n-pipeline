@@ -1,0 +1,69 @@
+# Postgres buffer for the Security Onion -> n8n -> local LLM -> Slack pipeline.
+#
+#   node tools/init-secrets.mjs                    # once: creates the passwords in ./secrets/
+#   docker compose up -d                           # start (first start also creates the schema)
+#   docker network connect soc-pipeline <n8n container>   # once, unless n8n was started on this network
+#
+# Passwords live in ./secrets/*.txt (never in this file). Step-by-step setup: INSTALL.md.
+name: soc-pipeline
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: soc-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: soc
+      POSTGRES_USER: soc_admin
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_admin_password
+      TZ: UTC
+      PGTZ: UTC
+    secrets:
+      - pg_admin_password
+      - pg_n8n_password
+    command:
+      - postgres
+      - -c
+      - shared_buffers=512MB          # the "large buffer": hot alert rows stay in memory
+      - -c
+      - effective_cache_size=2GB
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=128MB
+      - -c
+      - max_connections=50
+      - -c
+      - wal_compression=on
+      - -c
+      - log_min_duration_statement=2000   # log any query slower than 2 s
+      - -c
+      - timezone=UTC
+    volumes:
+      - soc_pg_data:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:15432:5432"   # admin access from this PC only (psql, DBeaver, pgAdmin)
+    networks:
+      soc-pipeline:
+        aliases: [soc-postgres]
+    shm_size: 256mb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U soc_admin -d soc"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+secrets:
+  pg_admin_password:
+    file: ./secrets/pg_admin_password.txt
+  pg_n8n_password:
+    file: ./secrets/pg_n8n_password.txt
+
+volumes:
+  soc_pg_data:
+    name: soc_pg_data
+
+networks:
+  soc-pipeline:
+    name: soc-pipeline
